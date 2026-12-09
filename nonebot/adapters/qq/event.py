@@ -414,8 +414,9 @@ class GroupMessageCreateEvent(QQMessageEvent):
     __type__ = EventType.GROUP_MESSAGE_CREATE
 
     author: GroupMemberAuthor
-    group_id: str
+    group_id: str | None = None
     group_openid: str
+    union_group_openid: str | None = None
 
     @override
     def get_message(self) -> Message:
@@ -661,6 +662,10 @@ class FriendRobotEvent(NoticeEvent):
 class FriendAddEvent(FriendRobotEvent):
     __type__ = EventType.FRIEND_ADD
 
+    scene: int | None = None
+    scene_param: str | None = None
+    short_code: str | None = None
+
 
 @register_event_class
 class FriendDelEvent(FriendRobotEvent):
@@ -681,6 +686,7 @@ class C2CMsgReceiveEvent(FriendRobotEvent):
 class GroupRobotEvent(NoticeEvent):
     timestamp: datetime
     group_openid: str
+    union_group_openid: str | None = None
     op_member_openid: str
 
     @override
@@ -716,6 +722,7 @@ class GroupMsgReceiveEvent(GroupRobotEvent):
 class GroupMemberEvent(NoticeEvent):
     timestamp: datetime
     group_openid: str
+    union_group_openid: str | None = None
     member_openid: str
 
     @override

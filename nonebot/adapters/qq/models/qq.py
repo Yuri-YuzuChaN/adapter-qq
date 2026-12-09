@@ -11,6 +11,8 @@ class FriendAuthor(BaseModel):
     user_openid: str
     union_openid: str | None = None
     username: str | None = None
+    avatar: str | None = None
+    bot: bool | None = None
 
 
 class GroupMemberAuthor(BaseModel):
@@ -20,6 +22,8 @@ class GroupMemberAuthor(BaseModel):
     member_role: Literal["member", "admin", "owner"]
     union_openid: str | None = None
     username: str | None = None
+    avatar: str | None = None
+    member_nickname: str | None = None
 
 
 class GroupMentionUser(BaseModel):
@@ -29,6 +33,8 @@ class GroupMentionUser(BaseModel):
     is_you: bool
     member_openid: str
     username: str
+    member_role: Literal["member", "admin", "owner"] | None = None
+    member_nickname: str | None = None
 
 
 class GroupMentionEveryone(BaseModel):
@@ -55,6 +61,34 @@ class Attachment(BaseModel):
         return v
 
 
+class PostMediaImagePrepareReturn(BaseModel):
+    upload_id: str
+    presigned_url: str
+    expires_in: int
+
+
+class PostMediaImageCompleteReturn(BaseModel):
+    image_id: str
+    url: str
+    ttl: int
+    preview_url: str
+
+
+class MediaImage(BaseModel):
+    image_id: str
+    url: str
+    file_name: str
+    preview_url: str
+    created_at: int
+    expires_at: int
+
+
+class GetMediaImagesReturn(BaseModel):
+    images: list[MediaImage]
+    next_cursor: str
+    total: int
+
+
 class Media(BaseModel):
     file_info: str
 
@@ -74,8 +108,17 @@ class _ReplyAuthor(BaseModel):
     member_openid: str | None = None
 
 
+class ArkData(BaseModel):
+    ark_type: str
+    prompt: str | None = None
+    ark_name: str | None = None
+    fields: dict[str, object] = Field(default_factory=dict)
+
+
 class QQReplyMessage(BaseModel):
-    content: str
+    ark_data: ArkData | None = None
+    msg_elements: list["QQReplyMessage"] | None = None
+    content: str = ""
     attachments: list[Attachment] | None = None
     message_type: int | None = None
     msg_idx: str | None = None
@@ -83,6 +126,7 @@ class QQReplyMessage(BaseModel):
 
 
 class QQMessage(BaseModel):
+    ark_data: ArkData | None = None
     id: str
     content: str
     timestamp: str
@@ -100,6 +144,7 @@ class UserQQMessage(QQMessage):
 
 class GroupQQMessage(QQMessage):
     author: GroupMemberAuthor
+    union_group_openid: str | None = None
 
 
 class MessageExtInfo(BaseModel):
@@ -166,6 +211,33 @@ class PostGroupMembersReturn(BaseModel):
     next_index: int | None = None
 
 
+class ShareLinkData(BaseModel):
+    url: str
+
+
+class GenerateUrlLinkReturn(BaseModel):
+    data: ShareLinkData
+
+
+class CardContent(BaseModel):
+    title: str
+    description: str
+    url: str
+    pic_url: str
+
+
+class MessageCard(BaseModel):
+    type: Literal["tuwen"] = "tuwen"
+    content: CardContent
+
+
+class UserInfoReturn(BaseModel):
+    username: str
+    avatar: str
+    allow_proactive_msg: bool
+    union_openid: str | None = None
+
+
 class GroupInfoReturn(BaseModel):
     group_openid: str
     group_name: str
@@ -173,6 +245,7 @@ class GroupInfoReturn(BaseModel):
     group_class_text: str
     group_tags: list[str]
     group_member_num: int
+    union_group_openid: str | None = None
 
 
 class GroupBotStateReturn(BaseModel):
@@ -266,6 +339,41 @@ class AutoApproved(BaseModel):
     strategy_id: str
 
 
+class GroupAction(BaseModel):
+    op: Literal["add", "del"]
+    group_openids: list[str] | None = None
+    group_ids: list[int] | None = None
+
+
+class PatchJoinApprovalStrategyReturn(BaseModel):
+    is_enable: Literal["on", "off"]
+    expire_at: datetime
+
+
+class PostJoinApprovalStrategyReturn(PatchJoinApprovalStrategyReturn):
+    strategy_id: str
+
+
+class JoinApprovalStrategy(PostJoinApprovalStrategyReturn):
+    group_openids: list[str] = Field(default_factory=list)
+    group_ids: list[str | int] = Field(default_factory=list)
+    whitelist_user_count: int
+    created_at: datetime
+    updated_at: datetime
+    remark: str | None = None
+
+
+class JoinApprovalStrategyListReturn(BaseModel):
+    strategies: list[JoinApprovalStrategy]
+    next_cursor: str
+
+
+class JoinApprovalWhitelistReturn(BaseModel):
+    strategy_id: str
+    whitelist_user_count: int
+    updated_at: datetime
+
+
 class MessageActionButton(BaseModel):
     template_id: Literal["1", "10"] = "1"  # 待废弃字段！！！
     callback_data: str | None = None
@@ -353,12 +461,17 @@ class MemberBlacklistOpReturn(BaseModel):
 
 
 __all__ = [
+    "ArkData",
     "Attachment",
     "AutoApproved",
     "BatchRemoveMembersReturn",
     "BlacklistUser",
+    "CardContent",
     "FriendAuthor",
+    "GenerateUrlLinkReturn",
+    "GetMediaImagesReturn",
     "GlobalMuteRule",
+    "GroupAction",
     "GroupBotStateReturn",
     "GroupInfoReturn",
     "GroupMember",
@@ -371,17 +484,23 @@ __all__ = [
     "GroupMentionUser",
     "GroupQQMessage",
     "GroupRestrictChatSettingReturn",
+    "JoinApprovalStrategy",
+    "JoinApprovalStrategyListReturn",
+    "JoinApprovalWhitelistReturn",
     "JoinRequest",
     "JoinRequestListReturn",
     "Media",
+    "MediaImage",
     "MemberBlacklistOpReturn",
     "MemberMuteState",
     "MessageActionButton",
+    "MessageCard",
     "MessageExtInfo",
     "MessagePromptKeyboard",
     "MessageStream",
     "MuteRecurringRule",
     "MuteScheduleRule",
+    "PatchJoinApprovalStrategyReturn",
     "PostC2CFilesPrepareReturn",
     "PostC2CFilesReturn",
     "PostC2CMessagesReturn",
@@ -389,6 +508,9 @@ __all__ = [
     "PostGroupFilesReturn",
     "PostGroupMembersReturn",
     "PostGroupMessagesReturn",
+    "PostJoinApprovalStrategyReturn",
+    "PostMediaImageCompleteReturn",
+    "PostMediaImagePrepareReturn",
     "PromptAction",
     "PromptButton",
     "PromptContent",
@@ -399,6 +521,8 @@ __all__ = [
     "QQReplyMessage",
     "ReviewQA",
     "SetMemberMuteState",
+    "ShareLinkData",
+    "UserInfoReturn",
     "UserQQMessage",
     "VerifyInfo",
 ]

@@ -16,6 +16,7 @@ from .models import (
     GroupMentionUser,
     MessageActionButton,
     MessageArk,
+    MessageCard,
     MessageEmbed,
     MessageKeyboard,
     MessageMarkdown,
@@ -137,6 +138,10 @@ class MessageSegment(BaseMessageSegment["Message"]):
     @staticmethod
     def ark(ark: MessageArk) -> "Ark":
         return Ark("ark", data={"ark": ark})
+
+    @staticmethod
+    def card(card: MessageCard) -> "Card":
+        return Card("card", data={"card": card})
 
     @staticmethod
     def embed(embed: MessageEmbed) -> "Embed":
@@ -410,6 +415,29 @@ class Ark(MessageSegment):
         return instance
 
 
+class _CardData(TypedDict):
+    card: MessageCard
+
+
+@dataclass
+class Card(MessageSegment):
+    if TYPE_CHECKING:
+        data: _CardData
+
+    @override
+    def __str__(self) -> str:
+        return f"<card:{self.data['card']!r}>"
+
+    @classmethod
+    @override
+    def _validate(cls, value) -> Self:
+        instance = super()._validate(value)
+        instance.data["card"] = type_validate_python(
+            MessageCard, instance.data.get("card")
+        )
+        return instance
+
+
 class _ReferenceData(TypedDict):
     reference: MessageReference
 
@@ -505,6 +533,7 @@ SEGMENT_TYPE_MAP: dict[str, type[MessageSegment]] = {
     "file": Attachment,
     "file_file": LocalAttachment,
     "ark": Ark,
+    "card": Card,
     "embed": Embed,
     "markdown": Markdown,
     "keyboard": Keyboard,
@@ -577,8 +606,8 @@ class Message(BaseMessage[MessageSegment]):
     def _construct(msg: str) -> Iterable[MessageSegment]:
         text_begin = 0
         msg = msg.replace("@everyone", "")
-        msg = re.sub(r"\<qqbot-at-everyone\s/\>", "", msg)
         for embed in re.finditer(
+            r"(?P<everyone><qqbot-at-everyone\s*/>)|"
             r"\<(?P<type>(?:@|#|emoji:))!?(?P<id>\w+?)\>|\<(?P<type1>qqbot-at-user) id=\"(?P<id1>\w+)\"\s/\>|\<faceType=(?P<faceType>\d+),faceId=\"(?P<faceId>\d+)\",ext=\"[\w\=]+\"\>",  # noqa: E501
             msg,
         ):
@@ -586,7 +615,9 @@ class Message(BaseMessage[MessageSegment]):
             if content:
                 yield Text("text", {"text": unescape(content)})
             text_begin = embed.pos + embed.end()
-            if embed.group("type") == "@":
+            if embed.group("everyone"):
+                yield MessageSegment.mention_everyone()
+            elif embed.group("type") == "@":
                 if embed.group("id") == "all":
                     yield MessageSegment.mention_everyone()
                 else:
@@ -608,10 +639,10 @@ class Message(BaseMessage[MessageSegment]):
     @classmethod
     def from_guild_message(cls, message: GuildMessage) -> Self:
         msg = cls()
-        if message.mention_everyone:
-            msg.append(MessageSegment.mention_everyone())
         if message.content:
             msg.extend(Message(message.content))
+        if message.mention_everyone and not msg["mention_everyone"]:
+            msg.insert(0, MessageSegment.mention_everyone())
         if message.attachments:
             msg.extend(
                 MessageSegment.image(seg.url) for seg in message.attachments if seg.url
@@ -691,13 +722,22 @@ class Message(BaseMessage[MessageSegment]):
                     at.data["is_bot"] = mention.is_you
         return msg
 
-    def extract_content(self, escape_text: bool = True) -> str:
-        return "".join(
-            seg.data["text"] if not escape_text and seg.type == "text" else str(seg)
-            for seg in self
-            if seg.type
-            in ("text", "emoji", "mention_user", "mention_everyone", "mention_channel")
-        )
+    def extract_content(self, escape_text: bool = True, *, group: bool = False) -> str:
+        parts = []
+        for seg in self:
+            if group and seg.type == "mention_everyone":
+                parts.append("<qqbot-at-everyone />")
+            elif not escape_text and seg.type == "text":
+                parts.append(seg.data["text"])
+            elif seg.type in (
+                "text",
+                "emoji",
+                "mention_user",
+                "mention_everyone",
+                "mention_channel",
+            ):
+                parts.append(str(seg))
+        return "".join(parts)
 
     @override
     def extract_plain_text(self) -> str:

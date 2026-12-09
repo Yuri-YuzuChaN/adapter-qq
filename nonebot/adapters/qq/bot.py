@@ -15,10 +15,11 @@ from typing import (
 )
 from typing_extensions import Never, override
 
-from nonebot.compat import type_validate_python
+from nonebot.compat import model_dump, type_validate_python
 from nonebot.drivers import Request, Response
 from nonebot.message import handle_event
 from pydantic import BaseModel
+from yarl import URL
 
 from nonebot.adapters import Bot as BaseBot
 
@@ -57,14 +58,21 @@ from .models import (
     ChannelPermissions,
     ChannelSubType,
     ChannelType,
+    ConfigVersion,
     Dispatch,
     EmojiType,
+    GenerateUrlLinkReturn,
     GetGuildAPIPermissionReturn,
     GetGuildRolesReturn,
+    GetMediaImagesReturn,
+    GetMenuReturn,
+    GetPanelReturn,
+    GetPanelsReturn,
     GetReactionUsersReturn,
     GetRoleMembersReturn,
     GetThreadReturn,
     GetThreadsListReturn,
+    GroupAction,
     GroupBotStateReturn,
     GroupInfoReturn,
     GroupMemberBlacklistReturn,
@@ -72,12 +80,16 @@ from .models import (
     GroupMembersReturn,
     GroupRestrictChatSettingReturn,
     Guild,
+    JoinApprovalStrategyListReturn,
+    JoinApprovalWhitelistReturn,
     JoinRequestListReturn,
     Media,
     Member,
     MemberBlacklistOpReturn,
+    Menu,
     MessageActionButton,
     MessageArk,
+    MessageCard,
     MessageEmbed,
     MessageKeyboard,
     MessageMarkdown,
@@ -85,7 +97,11 @@ from .models import (
     MessageReference,
     MessageSetting,
     MessageStream,
+    Panel,
+    PanelScope,
+    PanelTargetType,
     PatchGuildRoleReturn,
+    PatchJoinApprovalStrategyReturn,
     PinsMessage,
     PostC2CFilesPrepareReturn,
     PostC2CFilesReturn,
@@ -95,6 +111,10 @@ from .models import (
     PostGroupMembersReturn,
     PostGroupMessagesReturn,
     PostGuildRoleReturn,
+    PostJoinApprovalStrategyReturn,
+    PostMediaImageCompleteReturn,
+    PostMediaImagePrepareReturn,
+    PostPanelReturn,
     PrivateType,
     PutThreadReturn,
     RecommendChannel,
@@ -106,6 +126,7 @@ from .models import (
     SpeakPermission,
     UrlGetReturn,
     User,
+    UserInfoReturn,
 )
 from .models import Message as GuildMessage
 from .utils import API, exclude_none, log
@@ -432,9 +453,10 @@ class Bot(BaseBot):
         message: Message,
         msg_ref_id: str | None = None,
         escape_text: bool = True,
+        group: bool = False,
     ) -> dict[str, Any]:
         kwargs = {}
-        content = message.extract_content(escape_text) or None
+        content = message.extract_content(escape_text, group=group) or None
         kwargs["content"] = content
         if embed := (message["embed"] or None):
             kwargs["embed"] = embed[-1].data["embed"]
@@ -551,7 +573,10 @@ class Bot(BaseBot):
         kwargs = self._extract_send_message(
             message=message, msg_ref_id=msg_ref_id, escape_text=False
         )
-        if kwargs.get("embed"):
+        if cards := message["card"]:
+            kwargs["card"] = cards[-1].data["card"]
+            msg_type = 8
+        elif kwargs.get("embed"):
             msg_type = 4
         elif kwargs.get("ark"):
             msg_type = 3
@@ -612,9 +637,12 @@ class Bot(BaseBot):
     ) -> PostGroupMessagesReturn | PostGroupFilesReturn:
         message = self._prepare_message(message)
         kwargs = self._extract_send_message(
-            message=message, msg_ref_id=msg_ref_id, escape_text=False
+            message=message, msg_ref_id=msg_ref_id, escape_text=False, group=True
         )
-        if kwargs.get("embed"):
+        if cards := message["card"]:
+            kwargs["card"] = cards[-1].data["card"]
+            msg_type = 8
+        elif kwargs.get("embed"):
             msg_type = 4
         elif kwargs.get("ark"):
             msg_type = 3
@@ -664,8 +692,11 @@ class Bot(BaseBot):
         self,
         event: Event,
         message: str | Message | MessageSegment,
+        *,
+        private: bool = False,
         **kwargs,
     ) -> Any:
+        """回复事件。群消息可指定 private=True 私聊回复发送者，与群内回复共用序号。"""
         if isinstance(event, DirectMessageCreateEvent):
             # 私信需要使用 post_dms_messages
             # https://bot.q.qq.com/wiki/develop/api/openapi/dms/post_dms_messages.html#%E5%8F%91%E9%80%81%E7%A7%81%E4%BF%A1
@@ -701,6 +732,13 @@ class Bot(BaseBot):
             )
         elif isinstance(event, GroupMessageCreateEvent):
             event._reply_seq += 1
+            if private:
+                return await self.send_to_c2c(
+                    openid=event.author.member_openid,
+                    message=message,
+                    msg_id=event.id,
+                    msg_seq=event._reply_seq,
+                )
             ref_idx = None
             if event.message_scene:
                 ref_idx = next(
@@ -1862,13 +1900,225 @@ class Bot(BaseBot):
         )
         return await self._request(request)
 
+    @API
+    async def generate_url_link(
+        self, *, callback_data: str | None = None
+    ) -> GenerateUrlLinkReturn:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath("v2", "generate_url_link"),
+            json=exclude_none({"callback_data": callback_data}),
+        )
+        return type_validate_python(GenerateUrlLinkReturn, await self._request(request))
+
+    @API
+    async def get_menu(self) -> GetMenuReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath("v2", "menu"),
+        )
+        return type_validate_python(GetMenuReturn, await self._request(request))
+
+    @API
+    async def put_menu(self, *, menu: Menu | None = None) -> ConfigVersion:
+        request = Request(
+            "PUT",
+            self.adapter.get_api_base().joinpath("v2", "menu"),
+            json={"menu": model_dump(menu, exclude_none=True)}
+            if menu is not None
+            else {},
+        )
+        return type_validate_python(ConfigVersion, await self._request(request))
+
+    @API
+    async def get_panels(
+        self, *, scope: PanelScope, cursor: str | None = None, limit: int | None = None
+    ) -> GetPanelsReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath("v2", "panels"),
+            params=exclude_none({"scope": scope, "cursor": cursor, "limit": limit}),
+        )
+        return type_validate_python(GetPanelsReturn, await self._request(request))
+
+    @API
+    async def post_panel(
+        self,
+        *,
+        scope: PanelScope,
+        panel: Panel,
+        target_type: PanelTargetType | None = None,
+        user_openids: list[str] | None = None,
+        group_openids: list[str] | None = None,
+    ) -> PostPanelReturn:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath("v2", "panels"),
+            json=exclude_none(
+                {
+                    "scope": scope,
+                    "panel": model_dump(panel, exclude_none=True),
+                    "target_type": target_type,
+                    "user_openids": user_openids,
+                    "group_openids": group_openids,
+                }
+            ),
+        )
+        return type_validate_python(PostPanelReturn, await self._request(request))
+
+    @API
+    async def get_panel(self, *, panel_id: str) -> GetPanelReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath("v2", "panels", panel_id),
+        )
+        return type_validate_python(GetPanelReturn, await self._request(request))
+
+    @API
+    async def put_panel(self, *, panel_id: str, panel: Panel) -> ConfigVersion:
+        request = Request(
+            "PUT",
+            self.adapter.get_api_base().joinpath("v2", "panels", panel_id),
+            json={"panel": model_dump(panel, exclude_none=True)},
+        )
+        return type_validate_python(ConfigVersion, await self._request(request))
+
+    @API
+    async def delete_panel(self, *, panel_id: str) -> None:
+        request = Request(
+            "DELETE",
+            self.adapter.get_api_base().joinpath("v2", "panels", panel_id),
+        )
+        await self._request(request)
+
+    @API
+    async def put_panel_target(
+        self,
+        *,
+        panel_id: str,
+        op: Literal["add", "del"],
+        user_openids: list[str] | None = None,
+        group_openids: list[str] | None = None,
+    ) -> None:
+        request = Request(
+            "PUT",
+            self.adapter.get_api_base().joinpath("v2", "panels", panel_id, "target"),
+            json=exclude_none(
+                {"op": op, "user_openids": user_openids, "group_openids": group_openids}
+            ),
+        )
+        await self._request(request)
+
+    async def upload_media_image(
+        self, *, file_name: str, file_data: bytes, content_type: str
+    ) -> PostMediaImageCompleteReturn:
+        """上传图片素材，返回可在 Markdown 消息中引用的 url。"""
+        prepare = await self.post_media_image_prepare(
+            file_name=file_name,
+            file_size=len(file_data),
+            content_type=content_type,
+            md5=hashlib.md5(file_data).hexdigest(),
+            sha1=hashlib.sha1(file_data).hexdigest(),
+        )
+        md5 = await self.put_media_image(
+            presigned_url=prepare.presigned_url,
+            data=file_data,
+            content_type=content_type,
+        )
+        return await self.post_media_image_complete(
+            upload_id=prepare.upload_id, md5=md5
+        )
+
+    @API
+    async def post_media_image_prepare(
+        self, *, file_name: str, file_size: int, content_type: str, md5: str, sha1: str
+    ) -> PostMediaImagePrepareReturn:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath("v2", "media-images", "prepare"),
+            json={
+                "file_name": file_name,
+                "file_size": file_size,
+                "content_type": content_type,
+                "md5": md5,
+                "sha1": sha1,
+            },
+        )
+        return type_validate_python(
+            PostMediaImagePrepareReturn, await self._request(request)
+        )
+
+    @API
+    async def put_media_image(
+        self, *, presigned_url: str, data: bytes, content_type: str
+    ) -> str:
+        request = Request(
+            "PUT",
+            URL(presigned_url, encoded=True),
+            headers={"Content-Type": content_type},
+            content=data,
+        )
+        try:
+            response = await self.adapter.request(request)
+        except Exception as e:
+            raise NetworkError("Media image upload failed") from e
+        if not 200 <= response.status_code < 300:
+            raise ActionFailed(response)
+        etag = response.headers.get("ETag", "").strip('"')
+        if not etag:
+            raise ActionFailed(response)
+        return etag
+
+    @API
+    async def post_media_image_complete(
+        self, *, upload_id: str, md5: str
+    ) -> PostMediaImageCompleteReturn:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath("v2", "media-images", "complete"),
+            json={"upload_id": upload_id, "md5": md5},
+        )
+        return type_validate_python(
+            PostMediaImageCompleteReturn, await self._request(request)
+        )
+
+    @API
+    async def get_media_images(
+        self, *, cursor: str | None = None
+    ) -> GetMediaImagesReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath("v2", "media-images"),
+            params=exclude_none({"cursor": cursor}),
+        )
+        return type_validate_python(GetMediaImagesReturn, await self._request(request))
+
+    @API
+    async def delete_media_image(self, *, image_id: str) -> None:
+        request = Request(
+            "DELETE",
+            self.adapter.get_api_base().joinpath(
+                "v2", "media-images", image_id, "delete"
+            ),
+        )
+        await self._request(request)
+
     # C2C API
+    @API
+    async def get_user_info(self, *, user_openid: str) -> UserInfoReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath("v2", "users", user_openid, "info"),
+        )
+        return type_validate_python(UserInfoReturn, await self._request(request))
+
     @API
     async def post_c2c_messages(
         self,
         *,
         openid: str,
-        msg_type: Literal[0, 1, 2, 3, 4, 7],
+        msg_type: Literal[0, 1, 2, 3, 4, 7, 8],
+        card: MessageCard | None = None,
         content: str | None = None,
         markdown: MessageMarkdown | None = None,
         keyboard: MessageKeyboard | None = None,
@@ -1897,9 +2147,12 @@ class Bot(BaseBot):
         json_data = exclude_none(
             {
                 "msg_type": msg_type,
+                "card": model_dump(card) if card is not None else None,
                 "content": content,
                 "markdown": (
-                    markdown.dict(exclude_none=True) if markdown is not None else None
+                    model_dump(markdown, exclude_none=True)
+                    if markdown is not None
+                    else None
                 ),
                 "keyboard": (
                     keyboard.dict(exclude_none=True) if keyboard is not None else None
@@ -2119,7 +2372,8 @@ class Bot(BaseBot):
         self,
         *,
         group_openid: str,
-        msg_type: Literal[0, 1, 2, 3, 4, 7],
+        msg_type: Literal[0, 1, 2, 3, 4, 7, 8],
+        card: MessageCard | None = None,
         content: str | None = None,
         markdown: MessageMarkdown | None = None,
         keyboard: MessageKeyboard | None = None,
@@ -2150,9 +2404,10 @@ class Bot(BaseBot):
             json=exclude_none(
                 {
                     "msg_type": msg_type,
+                    "card": model_dump(card) if card is not None else None,
                     "content": content,
                     "markdown": (
-                        markdown.dict(exclude_none=True)
+                        model_dump(markdown, exclude_none=True)
                         if markdown is not None
                         else None
                     ),
@@ -2470,6 +2725,122 @@ class Bot(BaseBot):
             ),
         )
         return await self._request(request)
+
+    @API
+    async def get_join_approval_strategies(
+        self, *, cursor: str | None = None, limit: int | None = None
+    ) -> JoinApprovalStrategyListReturn:
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", "join_approval_strategy"
+            ),
+            params=exclude_none({"cursor": cursor, "limit": limit}),
+        )
+        return type_validate_python(
+            JoinApprovalStrategyListReturn, await self._request(request)
+        )
+
+    @API
+    async def post_join_approval_strategy(
+        self,
+        *,
+        group_openids: list[str] | None = None,
+        group_ids: list[int] | None = None,
+        is_enable: Literal["on", "off"] | None = None,
+        expire_at: str | datetime | None = None,
+        remark: str | None = None,
+    ) -> PostJoinApprovalStrategyReturn:
+        if (group_openids is None) == (group_ids is None):
+            raise ValueError("Provide exactly one of group_openids and group_ids")
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", "join_approval_strategy"
+            ),
+            json=exclude_none(
+                {
+                    "group_openids": group_openids,
+                    "group_ids": group_ids,
+                    "is_enable": is_enable,
+                    "expire_at": expire_at.isoformat()
+                    if isinstance(expire_at, datetime)
+                    else expire_at,
+                    "remark": remark,
+                }
+            ),
+        )
+        return type_validate_python(
+            PostJoinApprovalStrategyReturn, await self._request(request)
+        )
+
+    @API
+    async def patch_join_approval_strategy(
+        self,
+        *,
+        strategy_id: str,
+        is_enable: Literal["on", "off"] | None = None,
+        expire_at: str | datetime | None = None,
+        group_action: GroupAction | None = None,
+        remark: str | None = None,
+    ) -> PatchJoinApprovalStrategyReturn:
+        request = Request(
+            "PATCH",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", "join_approval_strategy", strategy_id
+            ),
+            json=exclude_none(
+                {
+                    "is_enable": is_enable,
+                    "expire_at": expire_at.isoformat()
+                    if isinstance(expire_at, datetime)
+                    else expire_at,
+                    "group_action": model_dump(group_action, exclude_none=True)
+                    if group_action is not None
+                    else None,
+                    "remark": remark,
+                }
+            ),
+        )
+        return type_validate_python(
+            PatchJoinApprovalStrategyReturn, await self._request(request)
+        )
+
+    @API
+    async def delete_join_approval_strategy(self, *, strategy_id: str) -> None:
+        request = Request(
+            "DELETE",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", "join_approval_strategy", strategy_id
+            ),
+        )
+        await self._request(request)
+
+    @API
+    async def execute_join_approval_strategy(self, *, strategy_id: str) -> None:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", "join_approval_strategy", strategy_id, "execute"
+            ),
+            json={},
+        )
+        await self._request(request)
+
+    @API
+    async def set_join_approval_strategy_whitelist(
+        self, *, strategy_id: str, op: Literal["add", "del"], whitelist_users: list[str]
+    ) -> JoinApprovalWhitelistReturn:
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", "join_approval_strategy", strategy_id, "whitelist_users"
+            ),
+            json={"op": op, "whitelist_users": whitelist_users},
+        )
+        return type_validate_python(
+            JoinApprovalWhitelistReturn, await self._request(request)
+        )
 
     @API
     async def get_group_members(
