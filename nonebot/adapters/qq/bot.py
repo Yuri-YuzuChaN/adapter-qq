@@ -1,9 +1,11 @@
 import asyncio
 from base64 import b64encode
+from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import random
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -26,11 +28,13 @@ from nonebot.adapters import Bot as BaseBot
 from .config import BotInfo
 from .event import (
     C2CMessageCreateEvent,
+    C2CMsgReceiveEvent,
     DirectMessageCreateEvent,
     Event,
     FriendAddEvent,
     GroupAddRobotEvent,
     GroupAtMessageCreateEvent,
+    GroupBotRecvScopeChangeEvent,
     GroupMemberAddEvent,
     GroupMessageCreateEvent,
     GuildMessageEvent,
@@ -73,6 +77,7 @@ from .models import (
     GetThreadReturn,
     GetThreadsListReturn,
     GroupAction,
+    GroupAnnouncesReturn,
     GroupBotStateReturn,
     GroupInfoReturn,
     GroupMemberBlacklistReturn,
@@ -80,6 +85,7 @@ from .models import (
     GroupMembersReturn,
     GroupRestrictChatSettingReturn,
     Guild,
+    InputNotify,
     JoinApprovalStrategyListReturn,
     JoinApprovalWhitelistReturn,
     JoinRequestListReturn,
@@ -106,6 +112,7 @@ from .models import (
     PostC2CFilesPrepareReturn,
     PostC2CFilesReturn,
     PostC2CMessagesReturn,
+    PostC2CStreamMessagesReturn,
     PostGroupFilesPrepareReturn,
     PostGroupFilesReturn,
     PostGroupMembersReturn,
@@ -124,6 +131,7 @@ from .models import (
     SetMemberMuteState,
     ShardUrlGetReturn,
     SpeakPermission,
+    SuggestPrompt,
     UrlGetReturn,
     User,
     UserInfoReturn,
@@ -134,10 +142,39 @@ from .utils import API, exclude_none, log
 if TYPE_CHECKING:
     from .adapter import Adapter
 
-# 分片转存 BDH 通道异常，请重试
-FILE_BDH_ERROR_CODE = 40093001
+MAX_API_RETRIES = 3
+TOKEN_EXPIRED_CODE = 40011027
 
 DEFAULT_FILENAME = "default"
+
+
+def _dump_suggest_prompt(
+    prompts: Sequence[SuggestPrompt | str] | None,
+) -> list[dict[str, Any]] | None:
+    if prompts is None:
+        return None
+    if isinstance(prompts, str) or not 1 <= len(prompts) <= 3:
+        raise ValueError("自动建议应为包含 1 至 3 条建议的列表")
+    return [
+        model_dump(
+            SuggestPrompt(text=item)
+            if isinstance(item, str)
+            else type_validate_python(SuggestPrompt, item)
+        )
+        for item in prompts
+    ]
+
+
+def _can_retry_request(request: Request) -> bool:
+    """服务端异常时，只重试幂等请求和可去重的消息。"""
+    if request.method in {"GET", "PUT", "DELETE"}:
+        return True
+    if request.url.path.endswith("/upload_part_finish"):
+        return True
+    if request.url.path.endswith(("/messages", "/stream_messages")):
+        body = request.json
+        return isinstance(body, dict) and bool(body.get("msg_id"))
+    return False
 
 
 async def _check_reply(
@@ -455,6 +492,8 @@ class Bot(BaseBot):
         escape_text: bool = True,
         group: bool = False,
     ) -> dict[str, Any]:
+        if (escape_text or group) and message["suggest_prompt"]:
+            raise ValueError("自动建议仅支持单聊消息")
         kwargs = {}
         content = message.extract_content(escape_text, group=group) or None
         kwargs["content"] = content
@@ -568,8 +607,14 @@ class Bot(BaseBot):
         msg_seq: int | None = None,
         event_id: str | None = None,
         msg_ref_id: str | None = None,
+        suggest_prompt: Sequence[SuggestPrompt | str] | None = None,
+        is_wakeup: bool | None = None,
     ) -> PostC2CMessagesReturn | PostC2CFilesReturn:
         message = self._prepare_message(message)
+        if suggestions := message["suggest_prompt"]:
+            if suggest_prompt is not None or len(suggestions) > 1:
+                raise ValueError("一条消息只能设置一次自动建议")
+            suggest_prompt = suggestions[0].data["suggest_prompt"]
         kwargs = self._extract_send_message(
             message=message, msg_ref_id=msg_ref_id, escape_text=False
         )
@@ -601,6 +646,8 @@ class Bot(BaseBot):
         else:
             msg_type = 0
 
+        if suggest_prompt is not None and msg_type not in (0, 2):
+            raise ValueError("自动建议仅支持单聊文本和 Markdown 消息")
         media: Media | None = None
         if msg_type == 7:
             media_kwargs = self._extract_qq_media(message)
@@ -619,6 +666,8 @@ class Bot(BaseBot):
 
         return await self.post_c2c_messages(
             openid=openid,
+            suggest_prompt=suggest_prompt,
+            is_wakeup=is_wakeup,
             msg_type=msg_type,
             msg_id=msg_id,
             msg_seq=msg_seq,
@@ -694,9 +743,16 @@ class Bot(BaseBot):
         message: str | Message | MessageSegment,
         *,
         private: bool = False,
+        suggest_prompt: Sequence[SuggestPrompt | str] | None = None,
         **kwargs,
     ) -> Any:
         """回复事件。群消息可指定 private=True 私聊回复发送者，与群内回复共用序号。"""
+        if suggest_prompt is not None:
+            if isinstance(suggest_prompt, str):
+                raise ValueError("自动建议应为列表")
+            message = self._prepare_message(message) + MessageSegment.suggest_prompt(
+                *suggest_prompt
+            )
         if isinstance(event, DirectMessageCreateEvent):
             # 私信需要使用 post_dms_messages
             # https://bot.q.qq.com/wiki/develop/api/openapi/dms/post_dms_messages.html#%E5%8F%91%E9%80%81%E7%A7%81%E4%BF%A1
@@ -724,7 +780,7 @@ class Bot(BaseBot):
                     "",
                 )
             return await self.send_to_c2c(
-                openid=event.author.id,
+                openid=event.author.user_openid,
                 message=message,
                 msg_id=event.id,
                 msg_seq=event._reply_seq,
@@ -773,13 +829,13 @@ class Bot(BaseBot):
                 return await self.send_to_dms(
                     guild_id=gid, event_id=event.event_id, message=message
                 )
-        elif isinstance(event, GroupAddRobotEvent):
+        elif isinstance(event, (GroupAddRobotEvent, GroupBotRecvScopeChangeEvent)):
             return await self.send_to_group(
                 group_openid=event.group_openid,
                 message=message,
                 event_id=event.event_id,
             )
-        elif isinstance(event, FriendAddEvent):
+        elif isinstance(event, (FriendAddEvent, C2CMsgReceiveEvent)):
             return await self.send_to_c2c(
                 openid=event.get_user_id(), message=message, event_id=event.event_id
             )
@@ -835,34 +891,34 @@ class Bot(BaseBot):
 
     async def _request(self, request: Request) -> Any:
         request.headers.update(await self.get_authorization_header())
-
-        try:
-            response = await self.adapter.request(request)
-        except Exception as e:
-            raise NetworkError("API request failed") from e
-
-        try:
-            return self._handle_response(response)
-        except UnauthorizedException as e:
-            log("DEBUG", "Access token expired, try to refresh it.")
-
-            # try to refresh access token
-            self._access_token = None
-            try:
-                request.headers.update(await self.get_authorization_header())
-            except Exception:
-                raise e from None
-
-            # resend request
+        refreshed = False
+        retries = 0
+        while True:
             try:
                 response = await self.adapter.request(request)
-            except Exception as ex:
-                raise NetworkError("API request failed") from ex
+            except Exception as e:
+                raise NetworkError("API request failed") from e
 
             try:
                 return self._handle_response(response)
-            except Exception as ex:
-                raise ex from None
+            except ActionFailed as e:
+                if retries >= MAX_API_RETRIES or isinstance(e, RateLimitException):
+                    raise
+                code = e.code
+                if code == TOKEN_EXPIRED_CODE and not refreshed:
+                    self._access_token = None
+                    request.headers.update(await self.get_authorization_header())
+                    refreshed = True
+                elif (
+                    code is not None
+                    and 50000000 <= code <= 59999999
+                    and _can_retry_request(request)
+                ):
+                    # 复用同一请求，保留原有 msg_id 和 msg_seq。
+                    await asyncio.sleep(2**retries + random.random())
+                else:
+                    raise
+                retries += 1
 
     # User API
     @API
@@ -1479,6 +1535,7 @@ class Bot(BaseBot):
         announces_type: int | None = None,
         recommend_channels: list[RecommendChannel] | None = None,
     ) -> None:
+        """频道公告接口已下线，仅为兼容旧版保留。"""
         request = Request(
             "POST",
             self.adapter.get_api_base().joinpath("guilds", guild_id, "announces"),
@@ -1499,6 +1556,7 @@ class Bot(BaseBot):
 
     @API
     async def delete_guild_announces(self, *, guild_id: str, message_id: str) -> None:
+        """频道公告接口已下线，仅为兼容旧版保留。"""
         request = Request(
             "DELETE",
             self.adapter.get_api_base().joinpath(
@@ -1543,6 +1601,7 @@ class Bot(BaseBot):
     async def get_schedules(
         self, *, channel_id: str, since: int | datetime | None = None
     ) -> list[Schedule]:
+        """频道日程接口已下线，仅为兼容旧版保留。"""
         if isinstance(since, datetime):
             since = int(since.timestamp() * 1000)
 
@@ -1555,6 +1614,7 @@ class Bot(BaseBot):
 
     @API
     async def get_schedule(self, *, channel_id: str, schedule_id: str) -> Schedule:
+        """频道日程接口已下线，仅为兼容旧版保留。"""
         request = Request(
             "GET",
             self.adapter.get_api_base().joinpath(
@@ -1575,6 +1635,7 @@ class Bot(BaseBot):
         jump_channel_id: str | None = None,
         remind_type: RemindType | int,
     ) -> Schedule:
+        """频道日程接口已下线，仅为兼容旧版保留。"""
         if isinstance(start_timestamp, datetime):
             start_timestamp = int(start_timestamp.timestamp() * 1000)
 
@@ -1618,6 +1679,7 @@ class Bot(BaseBot):
         jump_channel_id: int | None = None,
         remind_type: RemindType | int | None = None,
     ) -> Schedule:
+        """频道日程接口已下线，仅为兼容旧版保留。"""
         if isinstance(start_timestamp, datetime):
             start_timestamp = int(start_timestamp.timestamp() * 1000)
 
@@ -1654,6 +1716,7 @@ class Bot(BaseBot):
 
     @API
     async def delete_schedule(self, *, channel_id: str, schedule_id: str) -> None:
+        """频道日程接口已下线，仅为兼容旧版保留。"""
         request = Request(
             "DELETE",
             self.adapter.get_api_base().joinpath(
@@ -2117,7 +2180,7 @@ class Bot(BaseBot):
         self,
         *,
         openid: str,
-        msg_type: Literal[0, 1, 2, 3, 4, 7, 8],
+        msg_type: Literal[0, 1, 2, 3, 4, 6, 7, 8],
         card: MessageCard | None = None,
         content: str | None = None,
         markdown: MessageMarkdown | None = None,
@@ -2127,6 +2190,9 @@ class Bot(BaseBot):
         embed: MessageEmbed | None = None,
         image: None = None,
         message_reference: MessageReference | None = None,
+        input_notify: InputNotify | None = None,
+        is_wakeup: bool | None = None,
+        suggest_prompt: Sequence[SuggestPrompt | str] | None = None,
         stream: MessageStream | None = None,
         prompt_keyboard: MessagePromptKeyboard | None = None,
         action_button: MessageActionButton | None = None,
@@ -2135,9 +2201,12 @@ class Bot(BaseBot):
         msg_seq: int | None = None,
         timestamp: int | datetime | None = None,
     ) -> PostC2CMessagesReturn:
-        # tmp fix. content must not be none if sending media
-        # if media is not None and not content:
-        #    content = " "
+        if is_wakeup and (msg_id is not None or event_id is not None):
+            raise ValueError("互动召回消息不能同时指定 msg_id 或 event_id")
+        if input_notify is not None and msg_type != 6:
+            raise ValueError("输入中状态仅支持 msg_type=6")
+        if suggest_prompt is not None and msg_type not in (0, 2):
+            raise ValueError("自动建议仅支持单聊文本和 Markdown 消息")
 
         if isinstance(timestamp, datetime):
             timestamp = int(timestamp.timestamp())
@@ -2147,6 +2216,11 @@ class Bot(BaseBot):
         json_data = exclude_none(
             {
                 "msg_type": msg_type,
+                "suggest_prompt": _dump_suggest_prompt(suggest_prompt),
+                "input_notify": model_dump(input_notify, exclude_none=True)
+                if input_notify is not None
+                else None,
+                "is_wakeup": is_wakeup,
                 "card": model_dump(card) if card is not None else None,
                 "content": content,
                 "markdown": (
@@ -2193,6 +2267,56 @@ class Bot(BaseBot):
             json=json_data,
         )
         return type_validate_python(PostC2CMessagesReturn, await self._request(request))
+
+    @API
+    async def post_c2c_stream_messages(
+        self,
+        *,
+        openid: str,
+        input_mode: Literal["append", "replace"] | None = None,
+        input_state: int | None = None,
+        index: int | None = None,
+        content_type: Literal["text", "markdown"] | None = None,
+        content_raw: str | None = None,
+        event_id: str | None = None,
+        msg_id: str | None = None,
+        stream_msg_id: str | None = None,
+        msg_seq: int | None = None,
+        is_wakeup: bool | None = None,
+        suggest_prompt: Sequence[SuggestPrompt | str] | None = None,
+    ) -> PostC2CStreamMessagesReturn:
+        """发送单聊流式分片。index 从 0 开始，后续分片沿用首片返回的 id。
+
+        需要自动建议时，正文结束后跳过状态 10，在状态 20 的分片中传入建议。
+        """
+        if suggest_prompt is not None and input_state != 20:
+            raise ValueError("流式消息仅在 input_state=20 时支持自动建议")
+        if msg_id is not None and event_id is not None:
+            raise ValueError("msg_id 与 event_id 不能同时使用")
+        request = Request(
+            "POST",
+            self.adapter.get_api_base().joinpath(
+                "v2", "users", openid, "stream_messages"
+            ),
+            json=exclude_none(
+                {
+                    "input_mode": input_mode,
+                    "input_state": input_state,
+                    "index": index,
+                    "content_type": content_type,
+                    "content_raw": content_raw,
+                    "event_id": event_id,
+                    "msg_id": msg_id,
+                    "stream_msg_id": stream_msg_id,
+                    "msg_seq": msg_seq,
+                    "is_wakeup": is_wakeup,
+                    "suggest_prompt": _dump_suggest_prompt(suggest_prompt),
+                }
+            ),
+        )
+        return type_validate_python(
+            PostC2CStreamMessagesReturn, await self._request(request)
+        )
 
     @API
     async def post_c2c_files(
@@ -2279,29 +2403,16 @@ class Bot(BaseBot):
         presigned_url: str,
         data: bytes,
         semaphore: asyncio.Semaphore | None = None,
-        max_attempts: int = 3,
     ) -> None:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be at least 1")
-
         async with semaphore or nullcontext():
             await self.put_upload_part(presigned_url=presigned_url, data=data)
-            md5 = hashlib.md5(data).hexdigest()
-            for attempt in range(max_attempts):
-                try:
-                    await self.post_c2c_upload_part_finish(
-                        openid=openid,
-                        upload_id=upload_id,
-                        part_index=index,
-                        block_size=len(data),
-                        md5=md5,
-                    )
-                except ActionFailed as e:
-                    if e.code != FILE_BDH_ERROR_CODE or attempt == max_attempts - 1:
-                        raise
-                    await asyncio.sleep(5)
-                else:
-                    break
+            await self.post_c2c_upload_part_finish(
+                openid=openid,
+                upload_id=upload_id,
+                part_index=index,
+                block_size=len(data),
+                md5=hashlib.md5(data).hexdigest(),
+            )
 
     @API
     async def post_c2c_upload_prepare(
@@ -2525,29 +2636,16 @@ class Bot(BaseBot):
         presigned_url: str,
         data: bytes,
         semaphore: asyncio.Semaphore | None = None,
-        max_attempts: int = 3,
     ) -> None:
-        if max_attempts < 1:
-            raise ValueError("max_attempts must be at least 1")
-
         async with semaphore or nullcontext():
             await self.put_upload_part(presigned_url=presigned_url, data=data)
-            md5 = hashlib.md5(data).hexdigest()
-            for attempt in range(max_attempts):
-                try:
-                    await self.post_group_upload_part_finish(
-                        group_openid=group_openid,
-                        upload_id=upload_id,
-                        part_index=index,
-                        block_size=len(data),
-                        md5=md5,
-                    )
-                except ActionFailed as e:
-                    if e.code != FILE_BDH_ERROR_CODE or attempt == max_attempts - 1:
-                        raise
-                    await asyncio.sleep(5)
-                else:
-                    break
+            await self.post_group_upload_part_finish(
+                group_openid=group_openid,
+                upload_id=upload_id,
+                part_index=index,
+                block_size=len(data),
+                md5=hashlib.md5(data).hexdigest(),
+            )
 
     @API
     async def post_group_upload_prepare(
@@ -2640,6 +2738,24 @@ class Bot(BaseBot):
             self.adapter.get_api_base().joinpath("v2", "groups", group_id, "info"),
         )
         return type_validate_python(GroupInfoReturn, await self._request(request))
+
+    @API
+    async def get_group_announces(
+        self,
+        *,
+        group_openid: str,
+        cursor: str | None = None,
+        limit: int | None = None,
+    ) -> GroupAnnouncesReturn:
+        """分页查询群公告，首页还包含入群须知。"""
+        request = Request(
+            "GET",
+            self.adapter.get_api_base().joinpath(
+                "v2", "groups", group_openid, "announces"
+            ),
+            params=exclude_none({"cursor": cursor, "limit": limit}),
+        )
+        return type_validate_python(GroupAnnouncesReturn, await self._request(request))
 
     @API
     async def get_group_bot_state(

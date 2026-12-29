@@ -13,6 +13,7 @@ from nonebot.adapters.qq.models import (
     CardContent,
     Dispatch,
     GroupAction,
+    InputNotify,
     Menu,
     MenuItem,
     MessageCard,
@@ -20,6 +21,7 @@ from nonebot.adapters.qq.models import (
     Panel,
     PanelItem,
     SubMenuItem,
+    SuggestPrompt,
 )
 
 
@@ -145,7 +147,17 @@ async def test_get_user_info(bot, extra):
     assert result.allow_proactive_msg is False
 
 
-@pytest.mark.parametrize("extra", [{}, {"union_group_openid": "union"}])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {
+            "union_group_openid": "union",
+            "owner_openid": "owner",
+            "owner_union_openid": "owner_union",
+        },
+    ],
+)
 async def test_get_group_info(bot, extra):
     data = {
         "group_openid": "group",
@@ -163,6 +175,8 @@ async def test_get_group_info(bot, extra):
     request = bot.adapter.request.await_args.args[0]
     assert (request.method, request.url.path) == ("GET", "/v2/groups/group/info")
     assert result.union_group_openid == extra.get("union_group_openid")
+    assert result.owner_openid == extra.get("owner_openid")
+    assert result.owner_union_openid == extra.get("owner_union_openid")
 
 
 @pytest.mark.parametrize("verify", [None, False, True])
@@ -371,6 +385,12 @@ async def test_send_card_and_private_group_reply(bot):
         assert request.json["msg_id"] == "msg"
         assert request.json["card"] == {"type": "tuwen", "content": content}
 
+    await bot.send(event, "私聊回复", private=True, suggest_prompt=["继续"])
+    private = bot.adapter.request.await_args.args[0]
+    assert private.url.path == "/v2/users/user/messages"
+    assert private.json["msg_seq"] == 3
+    assert private.json["suggest_prompt"] == [{"text": "继续"}]
+
 
 async def test_group_mention_everyone(bot):
     bot.adapter.request = AsyncMock(return_value=Response(200, content="{}"))
@@ -392,3 +412,319 @@ async def test_group_recall_error(bot, code):
     with pytest.raises(ActionFailed) as exc:
         await bot.delete_group_message(group_openid="group", message_id="msg")
     assert exc.value.code == code
+
+
+async def test_group_announces(bot):
+    item = {
+        "content": "须知",
+        "publish_time": "2026-12-03T16:20:34+08:00",
+        "pinned": False,
+        "publisher_openid": "member",
+        "publisher_name": "群主",
+        "read_count": 0,
+        "images": [],
+        "type": "instruction",
+    }
+    announcement = {
+        **item,
+        "type": "announcement",
+        "pinned": True,
+        "images": ["https://example.com/pic"],
+    }
+    bot.adapter.request = AsyncMock(
+        side_effect=[
+            Response(
+                200,
+                content=json.dumps(
+                    {"announces": [item, announcement], "next_cursor": "next+/="}
+                ),
+            ),
+            Response(200, content='{"announces":[],"next_cursor":""}'),
+        ]
+    )
+    page = await bot.get_group_announces(group_openid="g")
+    assert page.announces[0].type == "instruction"
+    assert page.announces[0].publish_time.year == 2026
+    assert page.announces[1].images == announcement["images"]
+    last = await bot.get_group_announces(
+        group_openid="g", cursor=page.next_cursor, limit=10
+    )
+    assert not last.next_cursor
+    first, second = [call.args[0] for call in bot.adapter.request.await_args_list]
+    assert (first.method, first.url.path_qs) == ("GET", "/v2/groups/g/announces")
+    assert dict(second.url.query) == {"cursor": "next+/=", "limit": "10"}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {
+            "admin_permissions": [
+                {"permission": "at_all_members", "group_authorized": False}
+            ]
+        },
+    ],
+)
+async def test_group_bot_permissions(bot, extra):
+    data = {
+        "member_openid": "bot",
+        "joined_at": "2026-12-03T16:20:34+08:00",
+        "allow_proactive_msg": True,
+        "recv_msg_setting": "all",
+        "member_role": "admin",
+        **extra,
+    }
+    bot.adapter.request = AsyncMock(
+        return_value=Response(200, content=json.dumps(data))
+    )
+    state = await bot.get_group_bot_state(group_id="g")
+    if extra:
+        assert state.admin_permissions[0].permission == "at_all_members"
+        assert state.admin_permissions[0].group_authorized is False
+    else:
+        assert state.admin_permissions is None
+
+
+async def test_reply_to_group_scope_change(bot):
+    event = Adapter.payload_to_event(
+        Dispatch(
+            type="GROUP_BOT_RECV_SCOPE_CHANGE",
+            id="change",
+            data={
+                "timestamp": 1796119332,
+                "group_openid": "g",
+                "bot_openid": "bot",
+                "op_member_openid": "op",
+                "recv_msg_setting": "all",
+                "previous_recv_msg_setting": "only_mention",
+            },
+        )
+    )
+    bot.adapter.request = AsyncMock(
+        return_value=Response(200, content='{"id":"reply"}')
+    )
+    await bot.send(event, "已开启")
+    request = bot.adapter.request.await_args.args[0]
+    assert request.url.path == "/v2/groups/g/messages"
+    assert request.json["event_id"] == "change"
+    assert "msg_id" not in request.json
+
+
+async def test_c2c_suggestions(bot):
+    event = Adapter.payload_to_event(
+        Dispatch(
+            type="C2C_MESSAGE_CREATE",
+            data={
+                "id": "msg",
+                "content": "test",
+                "timestamp": "2026-12-18T00:00:00+08:00",
+                "author": {"id": "legacy", "user_openid": "user"},
+            },
+        )
+    )
+    bot.adapter.request = AsyncMock(return_value=Response(200, content="{}"))
+    await bot.send(
+        event, "请选择", suggest_prompt=["一", SuggestPrompt(text="二"), "三"]
+    )
+    await bot.send_to_c2c(
+        "user", MessageSegment.markdown("正文") + MessageSegment.suggest_prompt("继续")
+    )
+    await bot.post_c2c_messages(
+        openid="user", msg_type=6, input_notify=InputNotify(input_second=10)
+    )
+    text, md, notify = [
+        call.args[0].json for call in bot.adapter.request.await_args_list
+    ]
+    assert (
+        bot.adapter.request.await_args_list[0].args[0].url.path
+        == "/v2/users/user/messages"
+    )
+    assert text["msg_id"] == "msg"
+    assert text["msg_type"] == 0
+    assert text["content"] == "请选择"
+    assert text["suggest_prompt"] == [{"text": s} for s in "一二三"]
+    assert md["msg_type"] == 2
+    assert md["suggest_prompt"] == [{"text": "继续"}]
+    assert "content" not in md
+    assert notify["input_notify"] == {"input_type": 1, "input_second": 10}
+    assert "suggest_prompt" not in notify
+
+
+@pytest.mark.parametrize(
+    "prompts", [[], [""], [" "], ["字" * 21], ["1", "2", "3", "4"]]
+)
+async def test_invalid_suggestions(bot, prompts):
+    bot.adapter.request = AsyncMock()
+    with pytest.raises(ValueError, match="自动建议"):
+        await bot.send_to_c2c("user", "正文", suggest_prompt=prompts)
+    bot.adapter.request.assert_not_awaited()
+
+
+async def test_invalid_suggestion_target(bot):
+    bot.adapter.request = AsyncMock()
+    with pytest.raises(ValueError, match="自动建议"):
+        await bot.send_to_group("g", "正文" + MessageSegment.suggest_prompt("继续"))
+    with pytest.raises(ValueError, match="自动建议"):
+        await bot.post_c2c_messages(openid="user", msg_type=7, suggest_prompt=["继续"])
+    with pytest.raises(ValueError, match="input_state"):
+        await bot.post_c2c_stream_messages(
+            openid="user", input_state=10, suggest_prompt=["继续"]
+        )
+    bot.adapter.request.assert_not_awaited()
+
+
+async def test_c2c_stream_messages(bot):
+    bot.adapter.request = AsyncMock(
+        return_value=Response(
+            200,
+            content='{"id":"stream","remain_msg_len":0,"ext_info":{"ref_idx":"ref"}}',
+        )
+    )
+    start = await bot.post_c2c_stream_messages(
+        openid="u",
+        input_mode="replace",
+        input_state=1,
+        index=0,
+        content_type="markdown",
+        content_raw="正文",
+        msg_id="msg",
+        msg_seq=1,
+    )
+    assert start.ext_info.ref_idx == "ref"
+    assert start.remain_msg_len == 0
+    await bot.post_c2c_stream_messages(
+        openid="u",
+        input_mode="append",
+        input_state=20,
+        index=1,
+        content_type="markdown",
+        content_raw="",
+        msg_id="msg",
+        msg_seq=2,
+        stream_msg_id=start.id,
+        suggest_prompt=["字" * 20],
+    )
+    first, last = [call.args[0] for call in bot.adapter.request.await_args_list]
+    assert (first.method, first.url.path) == ("POST", "/v2/users/u/stream_messages")
+    assert first.json == {
+        "input_mode": "replace",
+        "input_state": 1,
+        "index": 0,
+        "content_type": "markdown",
+        "content_raw": "正文",
+        "msg_id": "msg",
+        "msg_seq": 1,
+    }
+    assert last.json["stream_msg_id"] == "stream"
+    assert last.json["content_raw"] == ""
+    assert last.json["suggest_prompt"] == [{"text": "字" * 20}]
+
+
+async def test_token_refresh_once(bot):
+    bot._get_authorization_header.side_effect = ["QQBot old", "QQBot new"]
+    bot.adapter.request = AsyncMock(
+        side_effect=[
+            Response(400, content='{"err_code":40011027}'),
+            Response(401, content='{"code":40011027}'),
+        ]
+    )
+    with pytest.raises(ActionFailed) as exc:
+        await bot.get_group_info(group_id="g")
+    assert exc.value.code == 40011027
+    assert bot.adapter.request.await_count == 2
+    assert (
+        bot.adapter.request.await_args.args[0].headers["Authorization"] == "QQBot new"
+    )
+
+
+async def test_retry_preserves_message_sequence(bot, monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr("nonebot.adapters.qq.bot.asyncio.sleep", sleep)
+    bot.adapter.request = AsyncMock(
+        side_effect=[
+            Response(500, content='{"err_code":50035001}'),
+            Response(500, content='{"code":50035001}'),
+            Response(200, content='{"id":"reply"}'),
+        ]
+    )
+    result = await bot.send_to_c2c("u", "hello", msg_id="msg", msg_seq=4)
+    assert result.id == "reply"
+    assert sleep.await_count == 2
+    for i, call in enumerate(sleep.await_args_list):
+        assert 2**i <= call.args[0] < 2**i + 1
+    for call in bot.adapter.request.await_args_list:
+        assert call.args[0].json["msg_id"] == "msg"
+        assert call.args[0].json["msg_seq"] == 4
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "attempts"),
+    [
+        (500, 50000000, 4),
+        (500, 59999999, 4),
+        (400, 40011028, 1),
+        (401, 40011036, 1),
+        (429, 50035001, 1),
+        (500, 60000000, 1),
+    ],
+)
+async def test_retry_limits(bot, monkeypatch, status, code, attempts):
+    monkeypatch.setattr("nonebot.adapters.qq.bot.asyncio.sleep", AsyncMock())
+    bot.adapter.request = AsyncMock(
+        return_value=Response(status, content=json.dumps({"err_code": code}))
+    )
+    with pytest.raises(ActionFailed) as exc:
+        await bot.get_group_info(group_id="g")
+    assert exc.value.code == code
+    assert bot.adapter.request.await_count == attempts
+
+
+async def test_no_retry_without_message_id(bot):
+    bot.adapter.request = AsyncMock(
+        return_value=Response(500, content='{"err_code":50035001}')
+    )
+    with pytest.raises(ActionFailed):
+        await bot.send_to_group("g", "hello")
+    bot.adapter.request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind", ["c2c", "group"])
+@pytest.mark.parametrize("code", [50095001, 40093001])
+async def test_upload_part_retry(bot, monkeypatch, kind, code):
+    monkeypatch.setattr("nonebot.adapters.qq.bot.asyncio.sleep", AsyncMock())
+    bot.adapter.request = AsyncMock(
+        side_effect=[
+            Response(200),
+            Response(400, content=json.dumps({"err_code": code})),
+            Response(204),
+        ]
+    )
+    upload = bot._group_upload_part if kind == "group" else bot._c2c_upload_part
+    args = ("target", "upload", 0, "https://cos.example/part", b"data")
+    if code == 40093001:
+        with pytest.raises(ActionFailed) as exc:
+            await upload(*args)
+        assert exc.value.code == code
+        assert bot.adapter.request.await_count == 2
+    else:
+        await upload(*args)
+        put, first, retry = [
+            call.args[0] for call in bot.adapter.request.await_args_list
+        ]
+        assert put.method == "PUT"
+        assert first.url.path.endswith("/upload_part_finish")
+        assert first.json == retry.json
+
+
+async def test_wakeup_and_input_notify(bot):
+    bot.adapter.request = AsyncMock(return_value=Response(200, content="{}"))
+    await bot.send_to_c2c("user", "提醒", is_wakeup=True)
+    assert bot.adapter.request.await_args.args[0].json["is_wakeup"] is True
+    with pytest.raises(ValueError, match="召回"):
+        await bot.send_to_c2c("user", "提醒", is_wakeup=True, msg_id="msg")
+    with pytest.raises(ValueError, match="msg_type"):
+        await bot.post_c2c_messages(
+            openid="user", msg_type=0, input_notify=InputNotify()
+        )
+    bot.adapter.request.assert_awaited_once()

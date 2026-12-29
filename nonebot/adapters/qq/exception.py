@@ -26,7 +26,9 @@ class ActionFailed(BaseActionFailed, QQAdapterException):
         self.body: dict | None = None
         if response.content:
             try:
-                self.body = json.loads(response.content)
+                body = json.loads(response.content)
+                if isinstance(body, dict):
+                    self.body = body
             except Exception:
                 pass
 
@@ -36,7 +38,12 @@ class ActionFailed(BaseActionFailed, QQAdapterException):
 
     @property
     def code(self) -> int | None:
-        return None if self.body is None else self.body.get("code", None)
+        if self.body is None:
+            return None
+        code = self.body.get("err_code", self.body.get("code"))
+        if isinstance(code, str) and code.isdecimal():
+            return int(code)
+        return code if isinstance(code, int) else None
 
     @property
     def message(self) -> str | None:

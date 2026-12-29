@@ -158,6 +158,25 @@ class PostC2CMessagesReturn(BaseModel):
     ext_info: MessageExtInfo | None = None
 
 
+class PostC2CStreamMessagesReturn(PostC2CMessagesReturn):
+    remain_msg_len: int | None = None
+
+
+class SuggestPrompt(BaseModel):
+    text: str
+
+    @field_validator("text", mode="after")
+    def check_text(cls, value: str) -> str:
+        if not value.strip() or len(value) > 20:
+            raise ValueError("自动建议不能为空且最多 20 个字符")
+        return value
+
+
+class InputNotify(BaseModel):
+    input_type: int = 1
+    input_second: int | None = None
+
+
 class PostGroupMessagesReturn(BaseModel):
     id: str | None = None
     timestamp: datetime | None = None
@@ -246,6 +265,34 @@ class GroupInfoReturn(BaseModel):
     group_tags: list[str]
     group_member_num: int
     union_group_openid: str | None = None
+    owner_openid: str | None = None
+    owner_union_openid: str | None = None
+
+
+class GroupAnnouncement(BaseModel):
+    content: str
+    publish_time: datetime
+    pinned: bool
+    publisher_openid: str
+    publisher_name: str
+    read_count: int
+    images: list[str] = Field(default_factory=list)
+    type: Literal["announcement", "instruction"]
+
+
+class GroupAnnouncesReturn(BaseModel):
+    announces: list[GroupAnnouncement]
+    next_cursor: str | None = None
+
+
+class BotPermissionItem(BaseModel):
+    permission: Literal["remove_member", "recall_others_message", "at_all_members"]
+    group_authorized: bool
+
+
+class BotPermissionChangeItem(BaseModel):
+    permission: Literal["remove_member", "recall_others_message", "at_all_members"]
+    enabled: bool
 
 
 class GroupBotStateReturn(BaseModel):
@@ -254,6 +301,7 @@ class GroupBotStateReturn(BaseModel):
     allow_proactive_msg: bool
     recv_msg_setting: Literal["all", "only_mention", "mention_and_context"]
     member_role: Literal["member", "owner", "admin"]
+    admin_permissions: list[BotPermissionItem] | None = None
 
 
 class MemberMuteState(BaseModel):
@@ -466,12 +514,16 @@ __all__ = [
     "AutoApproved",
     "BatchRemoveMembersReturn",
     "BlacklistUser",
+    "BotPermissionChangeItem",
+    "BotPermissionItem",
     "CardContent",
     "FriendAuthor",
     "GenerateUrlLinkReturn",
     "GetMediaImagesReturn",
     "GlobalMuteRule",
     "GroupAction",
+    "GroupAnnouncement",
+    "GroupAnnouncesReturn",
     "GroupBotStateReturn",
     "GroupInfoReturn",
     "GroupMember",
@@ -484,6 +536,7 @@ __all__ = [
     "GroupMentionUser",
     "GroupQQMessage",
     "GroupRestrictChatSettingReturn",
+    "InputNotify",
     "JoinApprovalStrategy",
     "JoinApprovalStrategyListReturn",
     "JoinApprovalWhitelistReturn",
@@ -504,6 +557,7 @@ __all__ = [
     "PostC2CFilesPrepareReturn",
     "PostC2CFilesReturn",
     "PostC2CMessagesReturn",
+    "PostC2CStreamMessagesReturn",
     "PostGroupFilesPrepareReturn",
     "PostGroupFilesReturn",
     "PostGroupMembersReturn",
@@ -522,6 +576,7 @@ __all__ = [
     "ReviewQA",
     "SetMemberMuteState",
     "ShareLinkData",
+    "SuggestPrompt",
     "UserInfoReturn",
     "UserQQMessage",
     "VerifyInfo",

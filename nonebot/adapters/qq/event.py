@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import Enum
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 from typing_extensions import override
 
 from nonebot.utils import escape_tag
@@ -11,6 +11,8 @@ from .message import Message
 from .models import (
     AudioAction,
     AutoApproved,
+    BotPermissionChangeItem,
+    BotPermissionItem,
     ButtonInteraction,
     Channel,
     ForumAuditResult,
@@ -122,12 +124,17 @@ class EventType(str, Enum):
     # GROUP_ROBOT_EVENT
     GROUP_ADD_ROBOT = "GROUP_ADD_ROBOT"
     GROUP_DEL_ROBOT = "GROUP_DEL_ROBOT"
+    GROUP_BOT_PROACTIVE_MSG_CHANGE = "GROUP_BOT_PROACTIVE_MSG_CHANGE"
+    GROUP_BOT_RECV_SCOPE_CHANGE = "GROUP_BOT_RECV_SCOPE_CHANGE"
+    GROUP_BOT_PERMISSION_CHANGE = "GROUP_BOT_PERMISSION_CHANGE"
+    # 已下线，保留旧事件的解析兼容性
     GROUP_MSG_REJECT = "GROUP_MSG_REJECT"
     GROUP_MSG_RECEIVE = "GROUP_MSG_RECEIVE"
 
     # GROUP_MEMBER_EVENT
     GROUP_MEMBER_ADD = "GROUP_MEMBER_ADD"
     GROUP_MEMBER_REMOVE = "GROUP_MEMBER_REMOVE"
+    GROUP_MEMBER_ROLE_CHANGE = "GROUP_MEMBER_ROLE_CHANGE"
 
     GROUP_JOIN_REQUEST = "GROUP_JOIN_REQUEST"
 
@@ -709,12 +716,42 @@ class GroupDelRobotEvent(GroupRobotEvent):
 
 
 @register_event_class
+class GroupBotProactiveMsgChangeEvent(GroupRobotEvent):
+    __type__ = EventType.GROUP_BOT_PROACTIVE_MSG_CHANGE
+
+    bot_openid: str
+    allow_proactive_msg: bool
+    previous_allow_proactive_msg: bool
+
+
+@register_event_class
+class GroupBotRecvScopeChangeEvent(GroupRobotEvent):
+    __type__ = EventType.GROUP_BOT_RECV_SCOPE_CHANGE
+
+    bot_openid: str
+    recv_msg_setting: Literal["all", "only_mention", "mention_and_context"]
+    previous_recv_msg_setting: Literal["all", "only_mention", "mention_and_context"]
+
+
+@register_event_class
+class GroupBotPermissionChangeEvent(GroupRobotEvent):
+    __type__ = EventType.GROUP_BOT_PERMISSION_CHANGE
+
+    bot_openid: str
+    changes: list[BotPermissionChangeItem]
+
+
+@register_event_class
 class GroupMsgRejectEvent(GroupRobotEvent):
+    """已下线，请使用 GroupBotRecvScopeChangeEvent。"""
+
     __type__ = EventType.GROUP_MSG_REJECT
 
 
 @register_event_class
 class GroupMsgReceiveEvent(GroupRobotEvent):
+    """已下线，请使用 GroupBotRecvScopeChangeEvent。"""
+
     __type__ = EventType.GROUP_MSG_RECEIVE
 
 
@@ -742,6 +779,16 @@ class GroupMemberAddEvent(GroupMemberEvent):
 @register_event_class
 class GroupMemberRemoveEvent(GroupMemberEvent):
     __type__ = EventType.GROUP_MEMBER_REMOVE
+
+
+@register_event_class
+class GroupMemberRoleChangeEvent(GroupMemberEvent):
+    __type__ = EventType.GROUP_MEMBER_ROLE_CHANGE
+
+    op_member_openid: str
+    member_role: Literal["member", "admin", "owner"]
+    previous_member_role: Literal["member", "admin", "owner"]
+    admin_permissions: list[BotPermissionItem] | None = None
 
 
 @register_event_class
@@ -796,11 +843,15 @@ __all__ = [
     "FriendRobotEvent",
     "GroupAddRobotEvent",
     "GroupAtMessageCreateEvent",
+    "GroupBotPermissionChangeEvent",
+    "GroupBotProactiveMsgChangeEvent",
+    "GroupBotRecvScopeChangeEvent",
     "GroupDelRobotEvent",
     "GroupJoinRequestEvent",
     "GroupMemberAddEvent",
     "GroupMemberEvent",
     "GroupMemberRemoveEvent",
+    "GroupMemberRoleChangeEvent",
     "GroupMessageCreateEvent",
     "GroupMsgReceiveEvent",
     "GroupMsgRejectEvent",

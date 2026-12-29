@@ -25,6 +25,7 @@ from .models import (
     MessageStream,
     QQMessage,
     QQReplyMessage,
+    SuggestPrompt,
 )
 from .models import Message as GuildMessage
 from .utils import escape, unescape
@@ -206,6 +207,11 @@ class MessageSegment(BaseMessageSegment["Message"]):
             _data["reset"] = reset
 
         return Stream("stream", data={"stream": MessageStream(**_data)})
+
+    @staticmethod
+    def suggest_prompt(*prompts: str | SuggestPrompt) -> "Suggestions":
+        """为单聊文本或 Markdown 消息添加自动建议。"""
+        return Suggestions("suggest_prompt", data={"suggest_prompt": list(prompts)})
 
     @staticmethod
     def prompt_keyboard(prompt_keyboard: MessagePromptKeyboard) -> "PromptKeyboard":
@@ -518,7 +524,14 @@ class Keyboard(MessageSegment):
         return instance
 
 
+class Suggestions(MessageSegment):
+    @override
+    def __str__(self) -> str:
+        return f"<suggest_prompt:{self.data['suggest_prompt']!r}>"
+
+
 SEGMENT_TYPE_MAP: dict[str, type[MessageSegment]] = {
+    "suggest_prompt": Suggestions,
     "text": Text,
     "emoji": Emoji,
     "mention_user": MentionUser,
