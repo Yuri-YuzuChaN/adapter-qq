@@ -2,7 +2,7 @@ from datetime import datetime, time, timedelta, timezone
 from typing import Literal, TypeAlias
 from urllib.parse import urlparse
 
-from nonebot.compat import field_validator
+from nonebot.compat import PYDANTIC_V2, ConfigDict, field_validator, model_validator
 from pydantic import BaseModel, Field
 
 
@@ -17,9 +17,9 @@ class FriendAuthor(BaseModel):
 
 class GroupMemberAuthor(BaseModel):
     id: str
-    bot: bool
+    bot: bool = False
     member_openid: str
-    member_role: Literal["member", "admin", "owner"]
+    member_role: Literal["member", "admin", "owner"] | None = None
     union_openid: str | None = None
     username: str | None = None
     avatar: str | None = None
@@ -28,9 +28,9 @@ class GroupMemberAuthor(BaseModel):
 
 class GroupMentionUser(BaseModel):
     scope: Literal["single"]
-    bot: bool
+    bot: bool = False
     id: str
-    is_you: bool
+    is_you: bool = False
     member_openid: str
     username: str
     member_role: Literal["member", "admin", "owner"] | None = None
@@ -39,11 +39,45 @@ class GroupMentionUser(BaseModel):
 
 class GroupMentionEveryone(BaseModel):
     scope: Literal["all"]
-    is_you: Literal[True]
-    username: str
+    is_you: bool = True
+    username: str = "全体成员"
+    id: str | None = None
+    member_openid: str | None = None
+    member_nickname: str | None = None
+    member_role: Literal["member", "admin", "owner"] | None = None
+    bot: bool = False
 
 
 GroupMention: TypeAlias = GroupMentionUser | GroupMentionEveryone
+
+
+class GroupNudgeUser(BaseModel):
+    id: str
+    member_openid: str
+    username: str | None = None
+    member_nickname: str | None = None
+    union_openid: str | None = None
+    bot: bool = False
+    is_you: bool = False
+
+    @model_validator(mode="before")
+    def fill_member_nickname(cls, values):
+        if isinstance(values, dict) and not values.get("member_nickname"):
+            return {**values, "member_nickname": values.get("username")}
+        return values
+
+
+class Nudge(BaseModel):
+    if PYDANTIC_V2:
+        model_config = ConfigDict(populate_by_name=True)
+    else:
+
+        class Config:
+            allow_population_by_field_name = True
+
+    from_: GroupNudgeUser = Field(alias="from")
+    to: GroupNudgeUser
+    action: str
 
 
 class Attachment(BaseModel):
@@ -53,9 +87,11 @@ class Attachment(BaseModel):
     width: int | None = None
     size: int | None = None
     url: str | None = None
+    voice_wav_url: str | None = None
+    asr_refer_text: str | None = None
 
-    @field_validator("url", mode="after")
-    def check_url(cls, v: str):
+    @field_validator("url", "voice_wav_url", mode="after")
+    def check_url(cls, v: str | None):
         if v and not urlparse(v).hostname:
             return f"https://{v}"
         return v
@@ -94,8 +130,8 @@ class Media(BaseModel):
 
 
 class _QQMessageScene(BaseModel):
-    ext: list[str]
-    source: str
+    ext: list[str] = Field(default_factory=list)
+    source: str = "default"
 
 
 class _ReplyAuthor(BaseModel):
@@ -144,7 +180,10 @@ class UserQQMessage(QQMessage):
 
 class GroupQQMessage(QQMessage):
     author: GroupMemberAuthor
+    group_openid: str | None = None
     union_group_openid: str | None = None
+    nudge: Nudge | None = None
+    msg_seq: int | None = None
 
 
 class MessageExtInfo(BaseModel):
@@ -534,6 +573,7 @@ __all__ = [
     "GroupMention",
     "GroupMentionEveryone",
     "GroupMentionUser",
+    "GroupNudgeUser",
     "GroupQQMessage",
     "GroupRestrictChatSettingReturn",
     "InputNotify",
@@ -553,6 +593,7 @@ __all__ = [
     "MessageStream",
     "MuteRecurringRule",
     "MuteScheduleRule",
+    "Nudge",
     "PatchJoinApprovalStrategyReturn",
     "PostC2CFilesPrepareReturn",
     "PostC2CFilesReturn",

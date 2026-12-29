@@ -18,13 +18,14 @@ from .models import (
     ForumAuditResult,
     ForumSourceInfo,
     FriendAuthor,
-    GroupMemberAuthor,
+    GroupQQMessage,
     Guild,
     JoinRequest,
     Member,
     MessageAudited,
     MessageDelete,
     MessageReaction,
+    Nudge,
     Post,
     QQMessage,
     QQReplyMessage,
@@ -417,13 +418,11 @@ class C2CMessageCreateEvent(QQMessageEvent):
 
 
 @register_event_class
-class GroupMessageCreateEvent(QQMessageEvent):
+class GroupMessageCreateEvent(QQMessageEvent, GroupQQMessage):
     __type__ = EventType.GROUP_MESSAGE_CREATE
 
-    author: GroupMemberAuthor
     group_id: str | None = None
     group_openid: str
-    union_group_openid: str | None = None
 
     @override
     def get_message(self) -> Message:
@@ -457,6 +456,18 @@ class GroupAtMessageCreateEvent(GroupMessageCreateEvent):
     __type__ = EventType.GROUP_AT_MESSAGE_CREATE
 
     to_me: bool = True
+
+
+class GroupNudgeEvent(GroupMessageCreateEvent):
+    """群戳一戳，沿用原群消息的事件名和回复方式。"""
+
+    nudge: Nudge
+
+
+class GroupAtNudgeEvent(GroupAtMessageCreateEvent, GroupNudgeEvent):
+    """通过 GROUP_AT_MESSAGE_CREATE 下发的戳一戳。"""
+
+    __type__ = EventType.GROUP_AT_MESSAGE_CREATE
 
 
 @register_event_class
@@ -843,6 +854,7 @@ __all__ = [
     "FriendRobotEvent",
     "GroupAddRobotEvent",
     "GroupAtMessageCreateEvent",
+    "GroupAtNudgeEvent",
     "GroupBotPermissionChangeEvent",
     "GroupBotProactiveMsgChangeEvent",
     "GroupBotRecvScopeChangeEvent",
@@ -855,6 +867,7 @@ __all__ = [
     "GroupMessageCreateEvent",
     "GroupMsgReceiveEvent",
     "GroupMsgRejectEvent",
+    "GroupNudgeEvent",
     "GroupRobotEvent",
     "GuildCreateEvent",
     "GuildDeleteEvent",

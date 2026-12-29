@@ -11,9 +11,9 @@ from nonebot.compat import type_validate_python
 from nonebot.adapters import Message as BaseMessage
 from nonebot.adapters import MessageSegment as BaseMessageSegment
 
-from .models import Attachment as QQAttachment
 from .models import (
     GroupMentionUser,
+    GroupQQMessage,
     MessageActionButton,
     MessageArk,
     MessageCard,
@@ -344,6 +344,8 @@ class MentionEveryone(MessageSegment):
 
 class _AttachmentData(TypedDict):
     url: str
+    voice_wav_url: NotRequired[str]
+    asr_refer_text: NotRequired[str]
 
 
 @dataclass
@@ -668,36 +670,34 @@ class Message(BaseMessage[MessageSegment]):
 
     @classmethod
     def from_qq_message(cls, message: QQMessage | QQReplyMessage) -> Self:
+        if isinstance(message, GroupQQMessage) and message.message_type == 104:
+            # 戳一戳文案中的昵称可能包含类似 @ 的标记，按原文保留。
+            return cls(MessageSegment.text(message.content))
+
         msg = cls()
-        # if isinstance(message, QQMessage) and message.msg_elements:
-        #     msg.append(Reference("reference", {
-        #         "reference": MessageReference(
-        #             message_id=message.msg_elements[0].msg_idx
-        #         ),
-        #         "message": message.msg_elements[0]
-        #     }))
         if message.content:
             msg.extend(Message(message.content))
-        if message.attachments:
-
-            def content_type(seg: QQAttachment):
-                ct = seg.content_type.split("/", maxsplit=1)[0]
-                if ct in {"image", "audio", "file", "video"}:
-                    return ct
-                return "file"
-
-            msg.extend(
-                Attachment(
-                    content_type(seg),
-                    data={"url": seg.url},
-                )
-                for seg in message.attachments
-                if seg.url
-            )
+        for seg in message.attachments or []:
+            url = seg.url or seg.voice_wav_url
+            if not url:
+                continue
+            content_type = seg.content_type.partition("/")[0]
+            if content_type == "voice":
+                content_type = "audio"
+            elif content_type not in {"image", "audio", "video"}:
+                content_type = "file"
+            attachment = Attachment(content_type, data={"url": url})
+            if seg.voice_wav_url:
+                attachment.data["voice_wav_url"] = seg.voice_wav_url
+            if seg.asr_refer_text is not None:
+                attachment.data["asr_refer_text"] = seg.asr_refer_text
+            msg.append(attachment)
 
         if isinstance(message, QQMessage) and message.mentions:
             mentions = {
-                m.id: m for m in message.mentions if isinstance(m, GroupMentionUser)
+                m.member_openid: m
+                for m in message.mentions
+                if isinstance(m, GroupMentionUser)
             }
         else:
             mentions = {}
@@ -711,7 +711,7 @@ class Message(BaseMessage[MessageSegment]):
                         MentionUser(
                             "mention_user",
                             {
-                                "user_id": mention.id,
+                                "user_id": mention.member_openid,
                                 "username": mention.username,
                                 "is_bot": True,
                             },
@@ -722,15 +722,18 @@ class Message(BaseMessage[MessageSegment]):
                         MentionUser(
                             "mention_user",
                             {
-                                "user_id": mention.id,
+                                "user_id": mention.member_openid,
                                 "username": mention.username,
                                 "is_bot": False,
                             },
                         )
                     )
         else:
+            # 兼容旧消息中使用 id 而非 member_openid 的提及。
+            by_id = {m.id: m for m in mentions.values()}
             for at in ats:
-                if mention := mentions.get(at.data["user_id"]):
+                user_id = at.data["user_id"]
+                if mention := mentions.get(user_id) or by_id.get(user_id):
                     at.data["username"] = mention.username
                     at.data["is_bot"] = mention.is_you
         return msg

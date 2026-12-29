@@ -28,7 +28,16 @@ from nonebot.adapters import Adapter as BaseAdapter
 
 from .bot import Bot
 from .config import BotInfo, Config
-from .event import EVENT_CLASSES, Event, MessageAuditEvent, ReadyEvent
+from .event import (
+    EVENT_CLASSES,
+    Event,
+    GroupAtMessageCreateEvent,
+    GroupAtNudgeEvent,
+    GroupMessageCreateEvent,
+    GroupNudgeEvent,
+    MessageAuditEvent,
+    ReadyEvent,
+)
 from .exception import ApiNotAvailable
 from .models import (
     Dispatch,
@@ -584,7 +593,16 @@ class Adapter(BaseAdapter):
             event = type_validate_python(Event, {"event_id": payload.id, **data})
             event.__type__ = payload.type  # type: ignore
             return event
-        return type_validate_python(EventClass, {"event_id": payload.id, **data})
+        # 戳一戳是两种群消息的子类型，不能覆盖原有事件注册。
+        if data.get("message_type") == 104 and data.get("nudge"):
+            if EventClass is GroupAtMessageCreateEvent:
+                EventClass = GroupAtNudgeEvent
+            elif EventClass is GroupMessageCreateEvent:
+                EventClass = GroupNudgeEvent
+        event = type_validate_python(EventClass, {"event_id": payload.id, **data})
+        if isinstance(event, GroupNudgeEvent):
+            event.to_me = event.nudge.to.is_you
+        return event
 
     @override
     async def _call_api(self, bot: Bot, api: str, **data: Any) -> Any:

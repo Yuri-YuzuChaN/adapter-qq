@@ -146,6 +146,33 @@ state = await bot.get_group_bot_state(group_id=group_openid)
 
 首页的 `page.announces` 可能包含入群须知（`type="instruction"`）。群主标识见 `info.owner_openid` 和 `info.owner_union_openid`，机器人管理员权限见 `state.admin_permissions`。
 
+### 群戳一戳
+
+QQ 通过 [群消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html) 和 [群 @ 消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html) 下发戳一戳，消息类型为 `104`。两种来源都可以用 `GroupNudgeEvent` 匹配。只想接收戳当前机器人的消息时，加上 `to_me()`。
+
+```python
+from nonebot import on_message
+from nonebot.adapters.qq import GroupNudgeEvent
+from nonebot.rule import is_type, to_me
+
+nudge = on_message(rule=is_type(GroupNudgeEvent) & to_me())
+
+
+@nudge.handle()
+async def _(event: GroupNudgeEvent):
+    sender = event.nudge.from_
+    name = sender.member_nickname or sender.member_openid
+    await nudge.finish(f"收到 {name} 的{event.nudge.action}！")
+```
+
+- `event.nudge.from_` 和 `event.nudge.to` 分别是发起者和接收者，`event.nudge.to.is_you` 表示接收者是否为当前机器人。原始文案保存在 `event.content`。
+- `GroupAtNudgeEvent` 同时属于 `GroupAtMessageCreateEvent` 和 `GroupNudgeEvent`，现有群消息处理器仍然生效。普通消息的 `event.nudge` 为 `None`。
+- 对群 @ 消息，每个机器人实例按群、消息 ID 和 `msg_seq` 记录最近 1024 条，用于过滤重复推送。未提供序号时按群和消息 ID 判断。
+
+### 语音附件
+
+`content_type="voice"` 的附件解析为 `audio` 消息段。可通过 `event.attachments` 或消息段的 `data` 获取原始地址 `url`、转换后的 `voice_wav_url` 和语音识别参考文本 `asr_refer_text`。后两项可能缺省。
+
 ### 单聊自动建议
 
 文本和 Markdown 消息支持最多 3 条建议，每条 1 至 20 个字符。以下两种写法任选其一。

@@ -1,5 +1,6 @@
 import asyncio
 from base64 import b64encode
+from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from datetime import datetime, timedelta, timezone
@@ -143,6 +144,7 @@ if TYPE_CHECKING:
     from .adapter import Adapter
 
 MAX_API_RETRIES = 3
+GROUP_AT_CACHE_SIZE = 1024
 TOKEN_EXPIRED_CODE = 40011027
 
 DEFAULT_FILENAME = "default"
@@ -225,6 +227,14 @@ async def _check_reply(
             ),
             None,
         )
+        # 群引用的单个消息元素可能仅含正文，没有 msg_idx。
+        if (
+            event.reply is None
+            and isinstance(event, GroupMessageCreateEvent)
+            and len(event.msg_elements) == 1
+            and not event.msg_elements[0].msg_idx
+        ):
+            event.reply = event.msg_elements[0]
         if not event.reply:
             return
         if (
@@ -268,7 +278,10 @@ async def _check_reply(
         # 当前 QQ 群引用消息可能不下发 MsgElement.author；这种情况下，引用消息
         # 正文开头的首个用户提及是 QQ 客户端自动添加的回复对象。
         if not author_ids and mention_id not in {
-            getattr(user, "id", None) for user in event.mentions or []
+            value
+            for user in event.mentions or []
+            for value in (user.id, user.member_openid)
+            if value
         }:
             return
 
@@ -290,6 +303,9 @@ def _check_at_me(
     message = event.get_message()
     if not message:
         message.append(MessageSegment.text(""))
+    if isinstance(event, GroupMessageCreateEvent) and event.message_type == 104:
+        event.original_message = message.copy()
+        return
     if isinstance(event, GroupAtMessageCreateEvent):
         event.original_message = message.copy()
         event.original_message.insert(0, MessageSegment.mention_user(bot.self_info.id))
@@ -374,6 +390,9 @@ class Bot(BaseBot):
         self._session_id: str | None = None
         # Bot 当前事件序号，可用于 Resume 重连
         self._sequence: int | None = None
+        self._recent_group_at: OrderedDict[tuple[str, str, int | None], None] = (
+            OrderedDict()
+        )
 
         # 群聊机器人鉴权信息
         self._access_token: str | None = None
@@ -474,6 +493,15 @@ class Bot(BaseBot):
         }
 
     async def handle_event(self, event: Event) -> None:
+        if isinstance(event, GroupAtMessageCreateEvent):
+            # 同一条群 @ 消息可能重复推送，按机器人分别记录最近的消息。
+            key = (event.group_openid, event.id, event.msg_seq)
+            if key in self._recent_group_at:
+                return
+            self._recent_group_at[key] = None
+            if len(self._recent_group_at) > GROUP_AT_CACHE_SIZE:
+                self._recent_group_at.popitem(last=False)
+
         if isinstance(event, (GuildMessageEvent, QQMessageEvent)):
             await _check_reply(self, event)
             _check_at_me(self, event)
